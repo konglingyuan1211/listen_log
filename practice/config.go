@@ -34,9 +34,9 @@ func ParseFlags() *SyslogConfig {
 	port := flag.Int("port", 1515, "监听端口")
 	proto := flag.String("proto", "UDP,TCP", "监听协议，多个协议用逗号分隔")
 	worker := flag.Int("worker", 0, "工作协程数量，0表示自动根据CPU核心数计算")
-	//pprofPort := flag.String("pprof", "6060", "pprof监听端口")
-	batchSize := flag.Int("batchSize", 5000, "批处理大小")
-	timeout := flag.Int("timeout", 100, "批处理超时时间(毫秒)")
+	flag.String("pprof", "6060", "pprof监听端口")
+	batchSize := flag.Int("batchSize", 100, "批处理大小")
+	timeout := flag.Int("timeout", 5, "批处理超时时间(毫秒)")
 	timeLayout := flag.String("timeLayout", "", "时间格式")
 	timeLocation := flag.String("timeLocation", "Asia/Shanghai", "时区")
 
@@ -54,7 +54,7 @@ func ParseFlags() *SyslogConfig {
 	// 如果没有指定worker数量，则根据CPU核心数自动计算
 	workerCount := *worker
 	if workerCount <= 0 {
-		workerCount = cpuNum * 100
+		workerCount = cpuNum
 	}
 
 	// 打印配置信息
@@ -75,7 +75,7 @@ func ParseFlags() *SyslogConfig {
 
 // GetBatchSize 从命令行参数获取批处理大小
 func GetBatchSize() int {
-	batchSize := 5000
+	batchSize := 1000
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "batchSize" {
 			if val, err := strconv.Atoi(f.Value.String()); err == nil {

@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -32,7 +31,9 @@ type SyslogInput struct {
 	reload     time.Duration
 	mtime      time.Time
 
-	processor *DefaultLogProcessor
+	processor    *MultiLogProcessor
+	currentShard *uint64
+	parse        *syslogParse.Parse
 }
 
 // StopFlag 用于控制停止标志
@@ -69,10 +70,10 @@ func (s *SyslogInput) SyslogDoCapture() {
 	// 设置信号监听，用于优雅关闭程序
 	sigChan := make(chan os.Signal, 1)
 
-	s.CustomRegexp = []*regexp.Regexp{}
+	//使用预编译的正则表达式
+	s.CustomRegexp = make([]*regexp.Regexp, 0, len(s.CustomRegexp))
 
 	for _, v := range s.syslogConfig.Regexp {
-		log.Println(v)
 		s.CustomRegexp = append(s.CustomRegexp, regexp.MustCompile(v))
 	}
 
@@ -87,7 +88,7 @@ func (s *SyslogInput) SyslogDoCapture() {
 	workerCount := s.syslogConfig.Worker
 
 	//TODO syslog Chan管道Buffer大小
-	bufferSize := 50000
+	bufferSize := 10000
 	channel := make(syslog.LogPartsChannel, bufferSize)
 	handler := syslog.NewChannelHandler(channel)
 	server.SetHandler(handler)
@@ -101,8 +102,6 @@ func (s *SyslogInput) SyslogDoCapture() {
 		udpAddr, err := net.ResolveUDPAddr("udp", s.syslogConfig.Addr)
 		if err != nil {
 			log.Printf("解析UDP地址失败: %v", err)
-			time.Sleep(30 * time.Second)
-			return
 		}
 		listenErr = server.ListenUDP(udpAddr.String())
 	}
@@ -113,8 +112,6 @@ func (s *SyslogInput) SyslogDoCapture() {
 			tcpAddr, err := net.ResolveTCPAddr("tcp", s.syslogConfig.Addr)
 			if err != nil {
 				log.Printf("解析TCP地址失败: %v", err)
-				time.Sleep(30 * time.Second)
-				return
 			}
 			listenErr = server.ListenTCP(tcpAddr.String())
 		}
@@ -122,13 +119,11 @@ func (s *SyslogInput) SyslogDoCapture() {
 
 	if listenErr != nil {
 		log.Println(listenErr)
-		time.Sleep(30 * time.Second)
 		return
 	}
 
 	if err := server.Boot(); err != nil {
 		log.Println(err)
-		time.Sleep(30 * time.Second)
 		return
 	}
 
@@ -139,22 +134,33 @@ func (s *SyslogInput) SyslogDoCapture() {
 	}
 	s.server = server
 
-	// 创建日志处理器
+	// 创建多日志处理器
 	batchSize := GetBatchSize()
 	timeout := GetTimeout()
-	processor := NewDefaultLogProcessor(batchSize, timeout, s)
 
-	// 创建ANTS工作池
-	pool, err := NewAntsWorkerPool(workerCount, processor)
-	if err != nil {
-		fmt.Printf("创建工作池失败: %v", err)
-		return
+	processor := NewMultiLogProcessor(workerCount, batchSize, timeout, s)
+	s.processor = processor
+
+	//初始化Parse函数
+	parse := syslogParse.New()
+
+	if len(s.syslogConfig.TimeLayout) > 0 {
+		loc := "Asia/Shanghai"
+		if len(s.syslogConfig.TimeLocation) > 0 {
+			loc = s.syslogConfig.TimeLocation
+		}
+		err := parse.SetTimeLayOut(s.syslogConfig.TimeLayout, loc)
+		if err != nil {
+			log.Printf("Failed to set time layout: %v", err)
+			return
+		}
 	}
-	pool.Start()
+	s.parse = parse
 
 	fmt.Printf("已启动 %d 个工作协程处理日志 \n", workerCount)
 
 	// 启动统计协程
+	pool := processor.workerPool
 	go func(pool *AntsWorkerPool) {
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
@@ -174,40 +180,10 @@ func (s *SyslogInput) SyslogDoCapture() {
 		}
 	}(pool)
 
-	// 修改分发协程数量为CPU核心数
-	fmt.Printf("启动 %d 个分发协程处理日志 \n", cpuNum)
-
-	// 使用WaitGroup确保所有分发协程都能正确启动和关闭
-	var wg sync.WaitGroup
-	wg.Add(cpuNum)
-
-	for i := 0; i < cpuNum; i++ {
-		go func(id int, channel syslog.LogPartsChannel, pool *AntsWorkerPool) {
-			defer wg.Done()
-			fmt.Printf("分发协程 %d 已启动 \n", id)
-
-			for logParts := range channel {
-				if err := pool.AddJobWithBackpressure(&logParts); err != nil {
-					// 记录错误但继续处理下一条日志
-					atomic.AddInt64(&pool.errorCount, 1)
-					fmt.Printf("分发协程 %d 添加任务失败: %v", id, err)
-				}
-			}
-
-			fmt.Printf("分发协程 %d 已退出", id)
-		}(i, channel, pool)
+	if err := pool.AddJobWithBackpressureChannel(&channel); err != nil {
+		// 记录错误但继续处理下一条日志
+		atomic.AddInt64(&pool.errorCount, 1)
 	}
-
-	// 添加一个goroutine来优雅地关闭分发协程
-	go func() {
-		<-sigChan
-		fmt.Println("正在关闭分发协程...")
-		// 关闭通道会导致所有分发协程退出循环
-		close(channel)
-		// 等待所有分发协程完成
-		wg.Wait()
-		fmt.Println("所有分发协程已关闭")
-	}()
 
 	server.Wait()
 
@@ -220,6 +196,9 @@ func (s *SyslogInput) SyslogDoCapture() {
 	// 停止接收新日志
 	server.Kill()
 
+	// 关闭处理器
+	processor.Close()
+
 	// 停止工作池
 	pool.Stop()
 
@@ -231,38 +210,10 @@ func (s *SyslogInput) HandleBatch(logs []*format.LogParts) error {
 	return s.ProcessBatch(logs)
 }
 
-// ProcessBatch 处理批次日志
-//func (s *SyslogInput) ProcessBatch(logs []format.LogParts) error {
-//	for _, logp := range logs {
-//		tag := logp["tag"].(string)
-//		content := logp["content"].(string)
-//
-//		//if strings.Contains(tag, "360sdns") == false &&
-//		//	strings.Contains(tag, "360dns") == false { //避免循环写爆本地日志
-//		//	log.Println("|tag=" + tag + "|content=" + content)
-//		//}
-//		log.Println("tag=" + tag + "|content=" + content)
-//		// TODO 处理单条日志
-//	}
-//	return nil
-//}
-
 // 处理log队列
 func (s *SyslogInput) ProcessBatch(logs []*format.LogParts) error {
-	parse := syslogParse.New()
-
-	if len(s.syslogConfig.TimeLayout) > 0 {
-		loc := "Asia/Shanghai"
-		if len(s.syslogConfig.TimeLocation) > 0 {
-			loc = s.syslogConfig.TimeLocation
-		}
-		err := parse.SetTimeLayOut(s.syslogConfig.TimeLayout, loc)
-		if err != nil {
-			log.Printf("Failed to set time layout: %v", err)
-			return err
-		}
-	}
-
+	now := uint32(time.Now().Unix())
+	//循环内不要输出日志
 	for _, logP := range logs {
 		var err error
 		var pb *dns360protocol.DnsMessage
@@ -277,55 +228,61 @@ func (s *SyslogInput) ProcessBatch(logs []*format.LogParts) error {
 		// 安全的类型断言 解析map的tag，content
 		var tag string
 		var content string
-		if *logP != nil {
-			if val, ok := (*logP)["tag"].(string); ok {
-				tag = val
-			}
-			if val, ok := (*logP)["content"].(string); ok {
-				content = val
-			}
+		lp := *logP
+		if val, ok := lp["tag"].(string); ok {
+			tag = val
+		}
+		if val, ok := lp["content"].(string); ok {
+			content = val
 		}
 
-		//client := logParts["client"].(string)
-		if strings.Contains(tag, "360sdns") == false &&
-			strings.Contains(tag, "360dns") == false { //避免循环写爆本地日志
-			//TODO 循环写
-			//log.Printf("|tag= %s |content= %s", tag, content)
+		// 过滤tag
+		if !strings.Contains(tag, "360sdns") && !strings.Contains(tag, "360dns") {
+			//TODO 跳过其他tag
+			//continue
 		}
-
+		//解析正则
 		for _, exp := range s.CustomRegexp {
-			pb, err = parse.ParseRegexp(exp, content)
+			pb, err = s.parse.ParseRegexp(exp, content, now)
 			if err == nil {
 				matchFlag = true
 				break
 			}
 		}
+		//2025/11/28 18:56:32 tnow:1757667836 serverAddress:"202.119.104.31" clientAddress:"223.2.43.8" clientPort:23253 firstQueryName:"api.miwifi.com" firstType:28 serverType:9
 
-		if matchFlag {
-			if pb != nil {
-				allowCount.WithLabelValues(tag).Add(1)
-				//TODO 加入DNS服务
-				//fmt.Println(pb.String())
-			} else {
-				log.Printf("server_nil: %s %s", tag, content)
-				dropCount.WithLabelValues("server_nil").Add(1)
-			}
-			//if s.dnsServer.XDNSServerIns != nil && pb != nil {
-			//	allowCount.WithLabelValues(tag).Add(1)
-			//	s.dnsServer.XDNSServerIns.ServeProtobuf(pb)
-			//} else {
-			//	log.Printf("server_nil: %s %s", tag, content)
-			//	dropCount.WithLabelValues("server_nil").Add(1)
-			//}
-		} else {
+		//2025/11/28 19:06:44 tnow:1764328004 clientAddress:"223.2.43.8" clientPort:23253 firstQueryName:"api.miwifi.com" firstType:28 firstClass:1 serverType:9
+
+		// 自定义解析
+		//pb, err = s.parse.ParseAuto(content, now)
+		//if err == nil {
+		//	matchFlag = true
+		//}
+
+		if !matchFlag {
 			if len(s.CustomRegexp) > 0 {
-				log.Printf("not_match:tag= %s |content=%s", tag, content)
+				//log.Printf("not_match:tag= %s |content=%s", tag, content)
 				dropCount.WithLabelValues("not_match").Add(1)
 			} else {
-				log.Printf("rule_is_empty: %s %s", tag, content)
+				//log.Printf("rule_is_empty: %s %s", tag, content)
 				dropCount.WithLabelValues("rule_is_empty").Add(1)
 			}
+			continue
 		}
+
+		if pb == nil {
+			dropCount.WithLabelValues("server_nil").Add(1)
+			continue
+		}
+
+		allowCount.WithLabelValues(tag).Add(1)
+
+		// TODO 推送 DNS 服务
+		//log.Println(pb)
+		//if s.dnsServer != nil && s.dnsServer.XDNSServerIns != nil {
+		//	s.dnsServer.XDNSServerIns.ServeProtobuf(pb)
+		//}
+
 	}
 
 	return nil
