@@ -160,26 +160,10 @@ func (s *SyslogInput) SyslogDoCapture() {
 	fmt.Printf("已启动 %d 个工作协程处理日志 \n", workerCount)
 
 	// 启动统计协程
+	processor.StartStat()
+
+	//开始处理逻辑
 	pool := processor.workerPool
-	go func(pool *AntsWorkerPool) {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-
-		var lastCount int64
-		for {
-			select {
-			case <-ticker.C:
-				pool.AdjustPoolSize() // 动态调整协程池大小
-				currentCount := pool.GetTotalCount()
-				increment := currentCount - lastCount
-				metrics := pool.GetMetrics()
-				log.Printf("已处理总日志数: %d, 最近3秒处理: %d, 错误数: %d, %s \n",
-					currentCount, increment, metrics.ErrorCount, pool.Status())
-				lastCount = currentCount
-			}
-		}
-	}(pool)
-
 	if err := pool.AddJobWithBackpressureChannel(&channel); err != nil {
 		// 记录错误但继续处理下一条日志
 		atomic.AddInt64(&pool.errorCount, 1)
@@ -203,6 +187,30 @@ func (s *SyslogInput) SyslogDoCapture() {
 	pool.Stop()
 
 	fmt.Printf("程序已关闭，共处理了 %d 条日志", pool.GetTotalCount())
+}
+
+// 启动统计协程
+func (p *MultiLogProcessor) StartStat() {
+	// 启动统计协程
+	pool := p.workerPool
+	go func(pool *AntsWorkerPool) {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+
+		var lastCount int64
+		for {
+			select {
+			case <-ticker.C:
+				pool.AdjustPoolSize() // 动态调整协程池大小
+				currentCount := pool.GetTotalCount()
+				increment := currentCount - lastCount
+				metrics := pool.GetMetrics()
+				log.Printf("已处理总日志数: %d, 最近3秒处理: %d, 错误数: %d, %s \n",
+					currentCount, increment, metrics.ErrorCount, pool.Status())
+				lastCount = currentCount
+			}
+		}
+	}(pool)
 }
 
 // HandleBatch 实现LogBatchHandler接口

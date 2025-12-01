@@ -32,28 +32,10 @@ type LogBatchHandler interface {
 
 // NewDefaultLogProcessor 创建新的默认日志处理器
 func NewDefaultLogProcessor(batchSize int, batchTimeout time.Duration, handler LogBatchHandler) *DefaultLogProcessor {
-	return NewDefaultLogProcessorWithBackpressure(batchSize, batchTimeout, handler, false, batchSize*10, "block", 5*time.Second)
-}
-
-// NewDefaultLogProcessorWithBackpressure 创建带有背压控制的默认日志处理器
-func NewDefaultLogProcessorWithBackpressure(batchSize int, batchTimeout time.Duration, handler LogBatchHandler,
-	backpressureEnabled bool, maxQueueSize int, dropStrategy string, blockTimeout time.Duration) *DefaultLogProcessor {
-
-	// 设置默认值
-	if maxQueueSize <= 0 {
-		maxQueueSize = batchSize * 10
-	}
-	if dropStrategy == "" {
-		dropStrategy = "block"
-	}
-	if blockTimeout <= 0 {
-		blockTimeout = 5 * time.Second
-	}
-
 	p := &DefaultLogProcessor{
 		batchSize:    batchSize,
 		batchTimeout: batchTimeout,
-		logChan:      make(chan *format.LogParts, maxQueueSize),
+		logChan:      make(chan *format.LogParts, batchSize*2),
 		stopChan:     make(chan struct{}),
 		bufferPool: sync.Pool{
 			New: func() interface{} {

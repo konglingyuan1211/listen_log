@@ -192,7 +192,7 @@ func (wp *AntsWorkerPool) AdjustPoolSize() {
 	}
 }
 
-// AddJobWithBackpressureChannel 添加带有背压控制的channel任务
+// AddJobWithBackpressureChannel 添加channel任务
 func (wp *AntsWorkerPool) AddJobWithBackpressureChannel(channel *syslog.LogPartsChannel) error {
 	go func() {
 		defer func() {
@@ -205,6 +205,7 @@ func (wp *AntsWorkerPool) AddJobWithBackpressureChannel(channel *syslog.LogParts
 
 		var wg sync.WaitGroup
 		wg.Add(len(processors))
+
 		// 并行调用所有处理器
 		for _, processor := range processors {
 			go func(p *DefaultLogProcessor) {
