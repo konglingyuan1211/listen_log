@@ -207,18 +207,23 @@ func (wp *AntsWorkerPool) AddJobWithBackpressureChannel(channel *syslog.LogParts
 		wg.Add(len(processors))
 
 		// 并行调用所有处理器
-		for _, processor := range processors {
+		for _, proc := range processors {
 			go func(p *DefaultLogProcessor) {
 				defer wg.Done()
 
 				for logParts := range *channel {
-					atomic.AddInt64(&wp.totalCount, 1)
-					if err := p.Process(&logParts); err != nil {
-						atomic.AddInt64(&wp.errorCount, 1)
-						log.Printf("Processor error %s", err)
+					select {
+					case <-p.stopChan:
+						return
+					default:
+						atomic.AddInt64(&wp.totalCount, 1)
+						if err := p.Process(&logParts); err != nil {
+							log.Printf("ERROR: %s | log=%v", err, logParts)
+							atomic.AddInt64(&wp.errorCount, 1)
+						}
 					}
 				}
-			}(processor)
+			}(proc)
 		}
 		wg.Wait() // 等待所有处理器完成
 

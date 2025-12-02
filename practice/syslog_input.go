@@ -169,7 +169,7 @@ func (s *SyslogInput) SyslogDoCapture() {
 		atomic.AddInt64(&pool.errorCount, 1)
 	}
 
-	server.Wait()
+	go server.Wait()
 
 	//服务结束关闭
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -178,13 +178,16 @@ func (s *SyslogInput) SyslogDoCapture() {
 	fmt.Println("收到关闭信号，正在优雅关闭...")
 
 	// 停止接收新日志
-	server.Kill()
+	listenErr = server.Kill()
+	if listenErr != nil {
+		log.Println(listenErr)
+	}
 
-	// 关闭处理器
+	//延时3秒
+	time.Sleep(2 * time.Second)
+
+	// 关闭处理器，ANTSWorkerPool会等待所有任务完成
 	processor.Close()
-
-	// 停止工作池
-	pool.Stop()
 
 	fmt.Printf("程序已关闭，共处理了 %d 条日志", pool.GetTotalCount())
 }

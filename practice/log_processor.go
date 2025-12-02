@@ -3,6 +3,7 @@ package practice
 import (
 	"fmt"
 	"gopkg.in/mcuadros/go-syslog.v2/format"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +75,7 @@ func NewMultiLogProcessor(
 	// 创建工作池
 	workerPool, err := NewAntsWorkerPool(cpuNum, processors) // 协程数为CPU核心数的2倍
 	if err != nil {
-		panic(fmt.Sprintf("创建工作池失败: %v", err))
+		log.Fatalf("Failed to create worker pool: %v", err)
 	}
 	workerPool.Start()
 
@@ -92,7 +93,7 @@ func NewMultiLogProcessor(
 	}
 }
 
-// Close 关闭所有处理器
+// Close 关闭所有处理器,停止工作池
 func (mp *MultiLogProcessor) Close() {
 	// 关闭所有日志处理器
 	for _, p := range mp.processors {
@@ -246,5 +247,11 @@ func (p *DefaultLogProcessor) FlushBuffer() {
 
 // Close 关闭处理器，停止处理goroutine
 func (p *DefaultLogProcessor) Close() {
-	close(p.stopChan)
+	if p.stopChan != nil {
+		close(p.stopChan)
+	}
+
+	if p.logChan != nil && len(p.logChan) <= 0 {
+		close(p.logChan)
+	}
 }
